@@ -1,4 +1,4 @@
-﻿﻿<#
+﻿<#
 .SYNOPSIS
     Read-only endpoint discovery for a cybersecurity assessment.
 

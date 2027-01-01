@@ -1,4 +1,4 @@
-﻿﻿<#
+﻿<#
 .SYNOPSIS
     Read-only Hyper-V discovery for a cybersecurity assessment.
 

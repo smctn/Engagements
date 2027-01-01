@@ -1,4 +1,4 @@
-﻿﻿<#
+﻿<#
 .SYNOPSIS
     Outside check of a client's domain for a cybersecurity assessment. Passive: no port scanning.
 
