@@ -7,8 +7,9 @@
       - Reads security settings from THIS computer: disk encryption, firewall,
         antivirus, updates, local accounts, installed software, listening
         ports and a short list of hardening settings.
-      - Writes the results as CSV files into ONE new folder. You review that
-        folder, then send it to the assessor.
+      - Writes the results as CSV files into ONE new folder and packs them
+        into ONE ZIP with a contents page. You look through it, then send the ZIP
+        to the assessor.
 
     WHAT THIS SCRIPT NEVER DOES
       - It makes no changes to this computer. It only reads: "Get-" commands,
@@ -50,8 +51,9 @@
 
         powershell.exe -ExecutionPolicy Bypass -File .\Invoke-EndpointDiscovery.ps1 -OutputRoot \\FS01\Assessment$
 
-      Afterwards, on any computer that can read the share, to combine all the
-      folders into one set of files with one row per computer:
+      Runs with -OutputRoot make no ZIP, because the next step makes one for all
+      computers together. On any computer that can write to the share, run this
+      once to combine all the folders into ONE ZIP:
 
         powershell.exe -ExecutionPolicy Bypass -File .\Invoke-EndpointDiscovery.ps1 -MergeFrom \\FS01\Assessment$
 
@@ -62,11 +64,13 @@
     Exact folder to write results to. Defaults to a new timestamped folder next to this script.
 
 .PARAMETER OutputRoot
-    A folder or share. The script creates one new folder per computer inside it.
+    A folder or share. The script creates one new folder per computer inside it
+    and makes no ZIP. Use -MergeFrom afterwards to make one ZIP for all of them.
 
 .PARAMETER MergeFrom
     A folder that holds the per-computer folders. Collects nothing. Combines
-    their CSV files into one new folder, keeping the newest run of each computer.
+    their CSV files into one new folder and one ZIP, keeping the newest run of
+    each computer.
 
 .PARAMETER SkipSoftware
     Skip the list of installed software.
@@ -75,7 +79,7 @@
     Skip the list of listening ports.
 
 .NOTES
-    Version: 1.0.0
+    Version: 1.1.0
     Requires: Windows PowerShell 5.1 or PowerShell 7 on Windows 10, Windows 11
     or Windows Server 2016 and later. No modules to install.
 #>
@@ -89,10 +93,98 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $FolderPrefix = 'Endpoint-Discovery'
 $ComputerName = "$env:COMPUTERNAME"
 if (-not $ComputerName) { $ComputerName = [System.Net.Dns]::GetHostName() }
+
+# ---------------------------------------------------------------------------
+# Contents page and ZIP
+# ---------------------------------------------------------------------------
+$ResultTitle = 'Endpoint discovery results'
+
+# What each file holds and why the assessor needs it. Printed on the contents page.
+$FileNotes = [ordered]@{
+    'ep_system.csv'          = 'One row per computer: Windows version, encryption, firewall, updates and hardening settings.'
+    'ep_volumes.csv'         = 'Drives and whether they are encrypted. No recovery keys.'
+    'ep_antivirus.csv'       = 'Antivirus products and their status.'
+    'ep_hotfixes.csv'        = 'Installed Windows updates.'
+    'ep_local_users.csv'     = 'Local accounts.'
+    'ep_local_admins.csv'    = 'Who is a local administrator.'
+    'ep_software.csv'        = 'Installed software and versions. Finds outdated programs.'
+    'ep_listening_ports.csv' = 'Programs that accept network connections.'
+}
+$NotCollected = @(
+    'No recovery keys, LAPS passwords, Wi-Fi keys or saved passwords.',
+    'No browser history, no documents and no lists of files.'
+)
+$script:SavedFiles = New-Object System.Collections.Generic.List[object]
+
+function Complete-Results {
+    # Puts the contents page on top of the log, then packs the files this script
+    # wrote (and nothing else in the folder) into one ZIP next to the folder.
+    $logLines = @(Get-Content -LiteralPath $LogFile -Encoding UTF8)
+    $skipped = @($logLines | Where-Object { $_ -like '* `[SKIPPED`] *' }).Count
+    $page = New-Object System.Collections.Generic.List[string]
+    $page.Add($ResultTitle)
+    $page.Add(('Made on {0} by script version {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $ScriptVersion))
+    $page.Add('')
+    $page.Add('WHAT IS IN HERE')
+    $page.Add('This is everything the script collected. Each file is a plain table you can open in Excel.')
+    $page.Add('')
+    foreach ($f in @($script:SavedFiles | Sort-Object Name)) {
+        $page.Add(('  {0}  ({1} rows)' -f $f.Name, $f.Rows))
+        if ($FileNotes.Contains($f.Name)) { $page.Add(('      {0}' -f $FileNotes[$f.Name])) }
+    }
+    $page.Add('')
+    $page.Add('WHAT IS NOT IN HERE')
+    foreach ($n in $NotCollected) { $page.Add(('  - {0}' -f $n)) }
+    $page.Add('')
+    if ($skipped -gt 0) { $page.Add(('{0} notes about things that could not be read are marked in the log below. That is normal when a feature is not in use.' -f $skipped)) }
+    $page.Add('The script changed nothing and sent nothing to the assessor. You decide whether to send this.')
+    $page.Add('')
+    $page.Add('FULL LOG OF WHAT THE SCRIPT DID')
+    foreach ($l in $logLines) { $page.Add($l) }
+    $pageName = '00_READ_ME_run_log.txt'
+    $pagePath = Join-Path $OutputPath $pageName
+    $page | Set-Content -LiteralPath $pagePath -Encoding UTF8
+    Remove-Item -LiteralPath $LogFile
+
+    $folder = (Resolve-Path -LiteralPath $OutputPath).ProviderPath.TrimEnd('\', '/')
+    $zipPath = '{0}.zip' -f $folder
+    # Results written straight to the top of a drive: put the ZIP there too.
+    if ($folder -match '^([A-Za-z]:)?$') {
+        $folder = '{0}{1}' -f $folder, [System.IO.Path]::DirectorySeparatorChar
+        $zipPath = Join-Path $folder 'Discovery-Results.zip'
+    }
+    if (Test-Path -LiteralPath $zipPath) { $zipPath = '{0}_{1}.zip' -f ($zipPath -replace '\.zip$', ''), (Get-Date -Format 'yyyyMMdd_HHmmss') }
+    $zipError = ''
+    try {
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in @($pageName) + @($script:SavedFiles | ForEach-Object { $_.Name } | Sort-Object)) {
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $folder $name), $name)
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    catch { $zipError = $_.Exception.Message }
+
+    Write-Host ''
+    if ($zipError) {
+        Write-Host ('The ZIP could not be made: {0}' -f $zipError) -ForegroundColor Yellow
+        Write-Host ('Please send this folder instead: {0}' -f $folder)
+    }
+    else {
+        Write-Host 'Done. This is the ONE file to send:' -ForegroundColor Green
+        Write-Host ('  {0}' -f $zipPath)
+        Write-Host ('To look through it first, open {0}. It says what each file is. The folder next to the ZIP holds the same files.' -f $pageName)
+        Write-Host 'Send the ZIP using the secure link your assessor gave you.'
+    }
+    if ($skipped -gt 0) { Write-Host ('{0} things could not be read. They are marked in {1}.' -f $skipped, $pageName) }
+}
 
 # ---------------------------------------------------------------------------
 # MERGE MODE: combine per-computer folders, collect nothing
@@ -119,6 +211,8 @@ if ($MergeFrom) {
 
     $mergedPath = Join-Path $MergeFrom ('{0}_MERGED_{1}' -f $FolderPrefix, (Get-Date -Format 'yyyyMMdd_HHmmss'))
     New-Item -ItemType Directory -Path $mergedPath -Force | Out-Null
+    $mergeLog = New-Object System.Collections.Generic.List[string]
+    $mergeLog.Add(('Combined {0} computers from {1} folders' -f $newest.Count, $folders.Count))
     $fileNames = @($newest.Values | ForEach-Object { Get-ChildItem -LiteralPath $_.Folder -Filter 'ep_*.csv' } | Select-Object -ExpandProperty Name -Unique | Sort-Object)
     foreach ($name in $fileNames) {
         $rows = New-Object System.Collections.Generic.List[object]
@@ -134,13 +228,28 @@ if ($MergeFrom) {
         if ($rows.Count -gt 0) {
             # Select-Object with the full column list keeps columns that only some script versions wrote.
             $rows | Select-Object -Property $columns.ToArray() | Export-Csv -Path (Join-Path $mergedPath $name) -NoTypeInformation -Encoding UTF8
+            $script:SavedFiles.Add([pscustomobject]@{ Name = $name; Rows = $rows.Count })
+            $mergeLog.Add(('Wrote {0} ({1} rows)' -f $name, $rows.Count))
             Write-Host ('Wrote {0} ({1} rows)' -f $name, $rows.Count)
         }
     }
     Write-Host ''
     Write-Host ('Combined {0} computers from {1} folders.' -f $newest.Count, $folders.Count) -ForegroundColor Green
     if ($unreadable.Count -gt 0) { Write-Host ('Left out, no readable ep_system.csv: {0}' -f ($unreadable -join ', ')) -ForegroundColor Yellow }
-    Write-Host ('Results folder: {0}' -f $mergedPath)
+    if ($unreadable.Count -gt 0) { $mergeLog.Add(('{0} [SKIPPED] Left out, no readable ep_system.csv: {1}' -f (Get-Date -Format 's'), ($unreadable -join ', '))) }
+
+    # Keep each computer's notes about things that could not be read.
+    foreach ($entry in @($newest.GetEnumerator() | Sort-Object Name)) {
+        foreach ($logName in @('run_log.txt', '00_READ_ME_run_log.txt')) {
+            $computerLog = Join-Path $entry.Value.Folder $logName
+            if (-not (Test-Path -LiteralPath $computerLog)) { continue }
+            foreach ($l in @(Get-Content -LiteralPath $computerLog -Encoding UTF8 | Where-Object { $_ -like '* `[SKIPPED`] *' })) { $mergeLog.Add(($l -replace '\[SKIPPED\] ', ('[SKIPPED] {0}: ' -f $entry.Name))) }
+        }
+    }
+    $OutputPath = $mergedPath
+    $LogFile = Join-Path $OutputPath 'run_log.txt'
+    $mergeLog | Set-Content -LiteralPath $LogFile -Encoding UTF8
+    Complete-Results
     return
 }
 
@@ -178,6 +287,7 @@ function Save-Csv {
     }
     $path = Join-Path $OutputPath $FileName
     $rowArray | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $script:SavedFiles.Add([pscustomobject]@{ Name = $FileName; Rows = $rowArray.Count })
     Write-Log ('Wrote {0} ({1} rows)' -f $FileName, $rowArray.Count)
 }
 
@@ -867,8 +977,8 @@ Save-Csv @([pscustomobject]$sys) 'ep_system.csv'
 # Finish
 # ---------------------------------------------------------------------------
 Write-Log 'Finished. Nothing has been sent anywhere.'
-Write-Host ''
-Write-Host 'Results folder:' -ForegroundColor Green
-Write-Host ('  {0}' -f $OutputPath)
-Write-Host 'Please review the files in that folder, then send the whole folder to your assessor using the secure link they gave you.'
-Write-Host 'Lines marked SKIPPED in run_log.txt show anything that could not be collected.'
+if ($OutputRoot) {
+    Write-Host ('Results folder: {0}' -f $OutputPath) -ForegroundColor Green
+    Write-Host 'When every computer has run, use -MergeFrom once to make the ONE ZIP to send.'
+}
+else { Complete-Results }

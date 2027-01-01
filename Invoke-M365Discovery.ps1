@@ -7,8 +7,9 @@
       - Opens your browser so you can sign in to Microsoft 365 as an administrator.
       - Reads tenant configuration from Microsoft Graph (Microsoft's official API)
         using READ-ONLY permissions.
-      - Writes the results as CSV and JSON files into ONE new folder next to this
-        script. You review that folder, then send it to the assessor.
+      - Writes the results as CSV files into ONE new folder and packs them
+        into ONE ZIP with a contents page. You look through it, then send the ZIP
+        to the assessor.
 
     WHAT THIS SCRIPT NEVER DOES
       - It makes no changes to the tenant. Every request to Microsoft Graph is an
@@ -43,7 +44,7 @@
       AuditLog.Read.All                         last sign-in dates, sign-in log, MFA registration
       RoleManagement.Read.Directory             admin role assignments
       UserAuthenticationMethod.Read.All         which MFA methods each user has registered
-      Reports.Read.All                          usage report (last activity per user)
+      Reports.Read.All                          usage report (only used when last sign-in dates are not available)
       ReportSettings.Read.All                   whether usage reports hide user names
       SecurityEvents.Read.All                   Secure Score
       DeviceManagementManagedDevices.Read.All   Intune devices (if Intune is used)
@@ -79,7 +80,7 @@
     How many days of legacy-protocol sign-ins to collect. Default 30.
 
 .NOTES
-    Version: 1.0.1
+    Version: 1.1.0
     Requires: Windows PowerShell 5.1 or PowerShell 7. No modules.
 #>
 [CmdletBinding()]
@@ -93,7 +94,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.1.0'
 
 # Microsoft's public "Microsoft Graph Command Line Tools" application ID.
 $ClientId = '14d82eec-204b-4c2f-b7e8-296a70dab67e'
@@ -152,7 +153,112 @@ function Save-Csv {
     }
     $path = Join-Path $OutputPath $FileName
     $rowArray | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $script:SavedFiles.Add([pscustomobject]@{ Name = $FileName; Rows = $rowArray.Count })
     Write-Log ('Wrote {0} ({1} rows)' -f $FileName, $rowArray.Count)
+}
+
+# ---------------------------------------------------------------------------
+# Contents page and ZIP
+# ---------------------------------------------------------------------------
+$ResultTitle = 'Microsoft 365 discovery results'
+
+# What each file holds and why the assessor needs it. Printed on the contents page.
+$FileNotes = [ordered]@{
+    'm365_tenant.csv'                  = 'Tenant name and directory sync status.'
+    'm365_domains.csv'                 = 'Your Microsoft 365 domains.'
+    'm365_licenses.csv'                = 'Licenses owned. Shows which security features you already pay for.'
+    'm365_users.csv'                   = 'Accounts with license, password age and last sign-in. Finds unused accounts.'
+    'm365_admin_roles.csv'             = 'Who holds administrator roles.'
+    'm365_named_locations.csv'         = 'Trusted networks and countries used by sign-in rules.'
+    'm365_conditional_access.csv'      = 'Conditional Access (sign-in) policies, one row each.'
+    'm365_auth_settings.csv'           = 'Tenant-wide sign-in and guest settings.'
+    'm365_mfa.csv'                     = 'Which kinds of multi-factor sign-in each person has set up. No phone numbers.'
+    'm365_legacy_auth_signins.csv'     = 'Recent sign-ins with old protocols that cannot use MFA.'
+    'm365_apps.csv'                    = 'Third-party apps connected to the tenant.'
+    'm365_app_permissions.csv'         = 'What those apps are allowed to read or change.'
+    'm365_app_registrations.csv'       = 'App registrations and when their secrets expire. Dates only.'
+    'm365_secure_score.csv'            = 'Microsoft''s own security score and its items.'
+    'm365_devices.csv'                 = 'Devices registered in Entra ID.'
+    'm365_intune_devices.csv'          = 'Devices managed by Intune, with encryption and compliance status.'
+    'm365_sharing.csv'                 = 'SharePoint and OneDrive outside-sharing settings.'
+    'm365_usage_activity.csv'          = 'Last activity date per user. Collected only because last sign-in dates were not available.'
+    'm365_exo_mailboxes.csv'           = 'Mailboxes and any forwarding set on them. No mail.'
+    'm365_exo_inbox_rules.csv'         = 'Inbox rules that forward, redirect or delete mail, a common sign of a break-in.'
+    'm365_exo_mailbox_permissions.csv' = 'Who can open or send as another mailbox.'
+    'm365_exo_mailbox_protocols.csv'   = 'Which mail protocols each mailbox allows.'
+    'm365_exo_settings.csv'            = 'Mail protection and audit settings.'
+}
+$NotCollected = @(
+    'No email, files, Teams messages or calendar items.',
+    'No passwords, app secrets or MFA phone numbers.',
+    'No sign-in token. It was discarded when the script ended.'
+)
+$script:SavedFiles = New-Object System.Collections.Generic.List[object]
+
+function Complete-Results {
+    # Puts the contents page on top of the log, then packs the files this script
+    # wrote (and nothing else in the folder) into one ZIP next to the folder.
+    $logLines = @(Get-Content -LiteralPath $LogFile -Encoding UTF8)
+    $skipped = @($logLines | Where-Object { $_ -like '* `[SKIPPED`] *' }).Count
+    $page = New-Object System.Collections.Generic.List[string]
+    $page.Add($ResultTitle)
+    $page.Add(('Made on {0} by script version {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $ScriptVersion))
+    $page.Add('')
+    $page.Add('WHAT IS IN HERE')
+    $page.Add('This is everything the script collected. Each file is a plain table you can open in Excel.')
+    $page.Add('')
+    foreach ($f in @($script:SavedFiles | Sort-Object Name)) {
+        $page.Add(('  {0}  ({1} rows)' -f $f.Name, $f.Rows))
+        if ($FileNotes.Contains($f.Name)) { $page.Add(('      {0}' -f $FileNotes[$f.Name])) }
+    }
+    $page.Add('')
+    $page.Add('WHAT IS NOT IN HERE')
+    foreach ($n in $NotCollected) { $page.Add(('  - {0}' -f $n)) }
+    $page.Add('')
+    if ($skipped -gt 0) { $page.Add(('{0} notes about things that could not be read are marked in the log below. That is normal when a feature is not in use.' -f $skipped)) }
+    $page.Add('The script changed nothing and sent nothing to the assessor. You decide whether to send this.')
+    $page.Add('')
+    $page.Add('FULL LOG OF WHAT THE SCRIPT DID')
+    foreach ($l in $logLines) { $page.Add($l) }
+    $pageName = '00_READ_ME_run_log.txt'
+    $pagePath = Join-Path $OutputPath $pageName
+    $page | Set-Content -LiteralPath $pagePath -Encoding UTF8
+    Remove-Item -LiteralPath $LogFile
+
+    $folder = (Resolve-Path -LiteralPath $OutputPath).ProviderPath.TrimEnd('\', '/')
+    $zipPath = '{0}.zip' -f $folder
+    # Results written straight to the top of a drive: put the ZIP there too.
+    if ($folder -match '^([A-Za-z]:)?$') {
+        $folder = '{0}{1}' -f $folder, [System.IO.Path]::DirectorySeparatorChar
+        $zipPath = Join-Path $folder 'Discovery-Results.zip'
+    }
+    if (Test-Path -LiteralPath $zipPath) { $zipPath = '{0}_{1}.zip' -f ($zipPath -replace '\.zip$', ''), (Get-Date -Format 'yyyyMMdd_HHmmss') }
+    $zipError = ''
+    try {
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in @($pageName) + @($script:SavedFiles | ForEach-Object { $_.Name } | Sort-Object)) {
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $folder $name), $name)
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    catch { $zipError = $_.Exception.Message }
+
+    Write-Host ''
+    if ($zipError) {
+        Write-Host ('The ZIP could not be made: {0}' -f $zipError) -ForegroundColor Yellow
+        Write-Host ('Please send this folder instead: {0}' -f $folder)
+    }
+    else {
+        Write-Host 'Done. This is the ONE file to send:' -ForegroundColor Green
+        Write-Host ('  {0}' -f $zipPath)
+        Write-Host ('To look through it first, open {0}. It says what each file is. The folder next to the ZIP holds the same files.' -f $pageName)
+        Write-Host 'Send the ZIP using the secure link your assessor gave you.'
+    }
+    if ($skipped -gt 0) { Write-Host ('{0} things could not be read. They are marked in {1}.' -f $skipped, $pageName) }
 }
 
 function Invoke-Section {
@@ -467,6 +573,7 @@ Write-Log ('Microsoft 365 discovery script version {0} started on {1}' -f $Scrip
 Write-Log ('Output folder: {0}' -f $OutputPath)
 Write-Log ('Read-only permissions requested: {0}' -f ($Scopes -join ', '))
 
+$script:Collected = $false
 try {
     try {
         if ($UseDeviceCode) { $script:AccessToken = Get-TokenWithDeviceCode }
@@ -488,6 +595,7 @@ try {
     $script:SkuNameById = @{}
     $script:RoleNameById = @{}
     $script:HasEntraP1 = $false
+    $script:HasSignInDates = $false
     $script:SignedInUpn = ''
 
     # --- 1. Tenant, domains, licenses, directory sync --------------------------
@@ -580,6 +688,8 @@ try {
             $users = @(Get-GraphAll ('/users?$select={0}&$top=500' -f $select))
         }
         $script:Users = $users
+        # Microsoft can accept the question and still return no dates, so look at the answers.
+        $script:HasSignInDates = ($hasSignIn -and @($users | Where-Object { $_.signInActivity -and ($_.signInActivity.lastSignInDateTime -or $_.signInActivity.lastNonInteractiveSignInDateTime -or $_.signInActivity.lastSuccessfulSignInDateTime) }).Count -gt 0)
         foreach ($u in $users) { $script:UserById["$($u.id)"] = $u }
 
         $rows = foreach ($u in $users) {
@@ -707,16 +817,7 @@ try {
         try { foreach ($sp in (Get-ServicePrincipals)) { $appNames["$($sp.appId)"] = $sp.displayName } }
         catch { Write-Log ('Application names not read, IDs are shown instead: {0}' -f $_.Exception.Message) 'SKIPPED' }
 
-        $jsonFolder = Join-Path $OutputPath 'conditional_access_json'
-        New-Item -ItemType Directory -Path $jsonFolder -Force | Out-Null
-
         $rows = foreach ($p in $policies) {
-            # Full policy as JSON, exactly as Microsoft returns it.
-            $safeName = ("$($p.displayName)" -replace '[^A-Za-z0-9 _.-]', '_').Trim()
-            if ($safeName.Length -gt 80) { $safeName = $safeName.Substring(0, 80) }
-            $jsonPath = Join-Path $jsonFolder ('{0}_{1}.json' -f $safeName, $p.id)
-            $p | ConvertTo-Json -Depth 20 | Out-File -FilePath $jsonPath -Encoding UTF8
-
             $c = $p.conditions
             $g = $p.grantControls
             $grant = @()
@@ -759,6 +860,7 @@ try {
                 SignInRiskLevels    = (Join-Values $c.signInRiskLevels)
                 UserRiskLevels      = (Join-Values $c.userRiskLevels)
                 DeviceFilter        = $deviceFilter
+                AuthenticationFlows = (Join-Values $c.authenticationFlows.transferMethods)
                 GrantOperator       = $(if ($g) { $g.operator } else { '' })
                 GrantControls       = (Join-Values $grant)
                 SessionControls     = $session
@@ -766,7 +868,6 @@ try {
             }
         }
         Save-Csv $rows 'm365_conditional_access.csv'
-        Write-Log ('Wrote {0} policy JSON files to conditional_access_json' -f $policies.Count)
     }
 
     # --- 5. Tenant-wide sign-in and security settings ---------------------------
@@ -1104,52 +1205,60 @@ try {
     }
 
     # --- 12. Usage report: last activity per user -------------------------------
-    Invoke-Section 'Usage report (last activity per user)' {
-        try {
-            $rs = Invoke-GraphGet '/admin/reportSettings'
-            if ($rs.displayConcealedNames) {
-                Write-Log 'Microsoft 365 usage reports are set to HIDE user names, so m365_usage_activity.csv will show anonymous IDs. To show names: Microsoft 365 admin center > Settings > Org settings > Reports > untick "Display concealed user, group, and site names", then run again.' 'SKIPPED'
-            }
-        }
-        catch { Write-Log ('Report privacy setting not read: {0}' -f $_.Exception.Message) 'SKIPPED' }
-
-        $uri = "{0}/v1.0/reports/getOffice365ActiveUserDetail(period='D90')" -f $GraphBase
-        if (-not $uri.StartsWith($GraphBase + '/')) { throw 'Unexpected report address.' }
-        Write-Log ('GET {0}' -f $uri) -Quiet
-        $target = Join-Path $OutputPath 'm365_usage_activity.csv'
-
-        # Request with AllowAutoRedirect=$false so the Bearer token is never forwarded
-        # to the short-lived download URL returned in the Location header.
-        $req = [System.Net.HttpWebRequest]::Create($uri)
-        $req.Method = 'GET'
-        $req.AllowAutoRedirect = $false
-        $req.Headers.Add('Authorization', ('Bearer {0}' -f $script:AccessToken))
-        $resp = $req.GetResponse()
-        $redirectUrl = $null
-        try {
-            $statusCode = [int]$resp.StatusCode
-            if ($statusCode -in @(301, 302, 303, 307, 308)) {
-                $redirectUrl = $resp.Headers['Location']
-            }
-            else {
-                $inStream = $resp.GetResponseStream()
-                $outStream = [System.IO.File]::Create($target)
-                try { $inStream.CopyTo($outStream) }
-                finally {
-                    $outStream.Dispose()
-                    if ($inStream) { $inStream.Dispose() }
+    # Only a stand-in for last sign-in dates. Not collected when m365_users.csv has them.
+    if ($script:HasSignInDates) {
+        Write-Log 'Usage report not collected, because last sign-in dates are already in m365_users.csv.'
+    }
+    else {
+        Invoke-Section 'Usage report (last activity per user)' {
+            try {
+                $rs = Invoke-GraphGet '/admin/reportSettings'
+                if ($rs.displayConcealedNames) {
+                    Write-Log 'Microsoft 365 usage reports are set to HIDE user names, so m365_usage_activity.csv will show anonymous IDs. To show names: Microsoft 365 admin center > Settings > Org settings > Reports > untick "Display concealed user, group, and site names", then run again.' 'SKIPPED'
                 }
             }
-        }
-        finally {
-            $resp.Close()
-        }
+            catch { Write-Log ('Report privacy setting not read: {0}' -f $_.Exception.Message) 'SKIPPED' }
 
-        if ($redirectUrl) {
-            if ($redirectUrl -notmatch '^https://') { throw ('Refusing non-HTTPS report redirect: {0}' -f $redirectUrl) }
-            Invoke-WebRequest -Method Get -Uri $redirectUrl -OutFile $target -UseBasicParsing
+            $uri = "{0}/v1.0/reports/getOffice365ActiveUserDetail(period='D90')" -f $GraphBase
+            if (-not $uri.StartsWith($GraphBase + '/')) { throw 'Unexpected report address.' }
+            Write-Log ('GET {0}' -f $uri) -Quiet
+            $target = Join-Path $OutputPath 'm365_usage_activity.csv'
+
+            # Request with AllowAutoRedirect=$false so the Bearer token is never forwarded
+            # to the short-lived download URL returned in the Location header.
+            $req = [System.Net.HttpWebRequest]::Create($uri)
+            $req.Method = 'GET'
+            $req.AllowAutoRedirect = $false
+            $req.Headers.Add('Authorization', ('Bearer {0}' -f $script:AccessToken))
+            $resp = $req.GetResponse()
+            $redirectUrl = $null
+            try {
+                $statusCode = [int]$resp.StatusCode
+                if ($statusCode -in @(301, 302, 303, 307, 308)) {
+                    $redirectUrl = $resp.Headers['Location']
+                }
+                else {
+                    $inStream = $resp.GetResponseStream()
+                    $outStream = [System.IO.File]::Create($target)
+                    try { $inStream.CopyTo($outStream) }
+                    finally {
+                        $outStream.Dispose()
+                        if ($inStream) { $inStream.Dispose() }
+                    }
+                }
+            }
+            finally {
+                $resp.Close()
+            }
+
+            if ($redirectUrl) {
+                if ($redirectUrl -notmatch '^https://') { throw ('Refusing non-HTTPS report redirect: {0}' -f $redirectUrl) }
+                Invoke-WebRequest -Method Get -Uri $redirectUrl -OutFile $target -UseBasicParsing
+            }
+            $usageRows = @(Import-Csv -LiteralPath $target).Count
+            $script:SavedFiles.Add([pscustomobject]@{ Name = 'm365_usage_activity.csv'; Rows = $usageRows })
+            Write-Log ('Wrote m365_usage_activity.csv ({0} rows)' -f $usageRows)
         }
-        Write-Log 'Wrote m365_usage_activity.csv'
     }
 
     # --- 13. Exchange Online (only with -IncludeExchange) -----------------------
@@ -1287,15 +1396,15 @@ try {
         Write-Log 'Exchange Online checks were not requested (run with -IncludeExchange to add them).'
     }
 
-    Write-Host ''
-    Write-Host 'Results folder:' -ForegroundColor Green
-    Write-Host ('  {0}' -f $OutputPath)
-    Write-Host 'Please review the files in that folder, then send the whole folder to your assessor using the secure link they gave you.'
-    Write-Host 'Lines marked SKIPPED in run_log.txt show anything that could not be collected, usually because of licensing.'
-    Write-Host 'Optional cleanup: revoke consent in Entra admin center > Enterprise applications > Microsoft Graph Command Line Tools > Permissions.'
+    $script:Collected = $true
 }
 finally {
     # Always discard the access token, even on Ctrl+C or unexpected errors.
     $script:AccessToken = $null
     Write-Log 'Finished. The sign-in token has been discarded. Nothing has been sent anywhere.'
+}
+
+if ($script:Collected) {
+    Complete-Results
+    Write-Host 'Optional cleanup: revoke consent in Entra admin center > Enterprise applications > Microsoft Graph Command Line Tools > Permissions.'
 }

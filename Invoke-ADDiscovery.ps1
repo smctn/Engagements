@@ -7,14 +7,18 @@
       - Reads configuration and account information from Active Directory.
       - Reads share permissions and the top-level folder permissions of each
         share on the servers you name.
-      - Writes the results as CSV, HTML and TXT files into ONE new folder next
-        to this script. You review that folder, then send it to the assessor.
+      - Writes the results as CSV files into ONE new folder and packs them
+        into ONE ZIP with a contents page. You look through it, then send the ZIP
+        to the assessor.
 
     WHAT THIS SCRIPT NEVER DOES
       - It makes no changes to Active Directory, Group Policy, servers or shares.
         Every directory command is a "Get-" command.
       - It does not read password hashes, LAPS passwords, BitLocker recovery
         keys, file contents or file listings.
+      - It does not copy your whole Group Policy. It keeps the security, browser
+        and USB settings and leaves out the rest (drive maps, printers, scripts
+        and so on). Values that look like a key or token are blanked out.
       - It does not send anything over the network to anyone. No uploads, no
         email, no web requests. The only network traffic is to your own domain
         controllers and the file servers you name.
@@ -28,8 +32,8 @@
       3. User accounts                                 (Get-ADUser)
       4. Privileged group membership                   (Get-ADGroup, Get-ADObject)
       5. Computer accounts                             (Get-ADComputer)
-      6. Entra Connect / Azure AD sync accounts        (Get-ADUser, Get-ADComputer)
-      7. Group Policy Objects                          (Get-GPO, Get-GPOReport)
+      6. Whether directory sync to Microsoft 365 is on (Get-ADObject)
+      7. Group Policy security settings and links      (Get-GPO, Get-GPOReport)
       8. Domain controller audit policy                (auditpol.exe /get)
       9. File shares and top-level folder permissions  (Get-SmbShare, Get-SmbShareAccess, Get-Acl;
          New-CimSession / Remove-CimSession open and close the remote connection
@@ -58,10 +62,10 @@
     Collect only shares from this computer (or -Servers). Skips every Active Directory section.
 
 .PARAMETER SkipGpo
-    Skip the Group Policy report.
+    Skip the Group Policy section.
 
 .NOTES
-    Version: 1.0.1
+    Version: 1.1.0
     Requires: Windows PowerShell 5.1 or PowerShell 7. The ActiveDirectory and
     GroupPolicy modules, which are already present on a domain controller.
 #>
@@ -74,7 +78,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.1.0'
 
 # ---------------------------------------------------------------------------
 # Output folder and logging helpers
@@ -108,7 +112,98 @@ function Save-Csv {
     }
     $path = Join-Path $OutputPath $FileName
     $rowArray | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $script:SavedFiles.Add([pscustomobject]@{ Name = $FileName; Rows = $rowArray.Count })
     Write-Log ('Wrote {0} ({1} rows)' -f $FileName, $rowArray.Count)
+}
+
+# ---------------------------------------------------------------------------
+# Contents page and ZIP
+# ---------------------------------------------------------------------------
+$ResultTitle = 'Active Directory discovery results'
+
+# What each file holds and why the assessor needs it. Printed on the contents page.
+$FileNotes = [ordered]@{
+    'ad_domain_info.csv'       = 'Domain and forest settings, domain controllers, trusts, and whether directory sync is on. Shows the age and health of the domain.'
+    'ad_password_policy.csv'   = 'Password length, age and lockout rules. Compared with current guidance.'
+    'ad_users.csv'             = 'User accounts with last logon date, password age and risky account options. Finds old accounts and weak settings.'
+    'ad_privileged_groups.csv' = 'Who is in the administrator groups. Shows who has full control.'
+    'ad_computers.csv'         = 'Computers with Windows version and last logon date. Finds old systems.'
+    'ad_gpo_links.csv'         = 'Names of the Group Policy Objects and where each is linked. No settings.'
+    'ad_security_settings.csv' = 'Security, browser and USB settings from Group Policy, and the audit policy of this domain controller.'
+    'ad_shares.csv'            = 'Shared folders and who can open them.'
+    'ad_share_ntfs.csv'        = 'Permissions on the top folder of each share. No file names.'
+}
+$NotCollected = @(
+    'No passwords, password hashes, LAPS passwords or BitLocker recovery keys.',
+    'No files and no lists of files.',
+    'No Group Policy settings outside security, browser and USB. Drive maps, printers and scripts are left out.'
+)
+$script:SavedFiles = New-Object System.Collections.Generic.List[object]
+
+function Complete-Results {
+    # Puts the contents page on top of the log, then packs the files this script
+    # wrote (and nothing else in the folder) into one ZIP next to the folder.
+    $logLines = @(Get-Content -LiteralPath $LogFile -Encoding UTF8)
+    $skipped = @($logLines | Where-Object { $_ -like '* `[SKIPPED`] *' }).Count
+    $page = New-Object System.Collections.Generic.List[string]
+    $page.Add($ResultTitle)
+    $page.Add(('Made on {0} by script version {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $ScriptVersion))
+    $page.Add('')
+    $page.Add('WHAT IS IN HERE')
+    $page.Add('This is everything the script collected. Each file is a plain table you can open in Excel.')
+    $page.Add('')
+    foreach ($f in @($script:SavedFiles | Sort-Object Name)) {
+        $page.Add(('  {0}  ({1} rows)' -f $f.Name, $f.Rows))
+        if ($FileNotes.Contains($f.Name)) { $page.Add(('      {0}' -f $FileNotes[$f.Name])) }
+    }
+    $page.Add('')
+    $page.Add('WHAT IS NOT IN HERE')
+    foreach ($n in $NotCollected) { $page.Add(('  - {0}' -f $n)) }
+    $page.Add('')
+    if ($skipped -gt 0) { $page.Add(('{0} notes about things that could not be read are marked in the log below. That is normal when a feature is not in use.' -f $skipped)) }
+    $page.Add('The script changed nothing and sent nothing to the assessor. You decide whether to send this.')
+    $page.Add('')
+    $page.Add('FULL LOG OF WHAT THE SCRIPT DID')
+    foreach ($l in $logLines) { $page.Add($l) }
+    $pageName = '00_READ_ME_run_log.txt'
+    $pagePath = Join-Path $OutputPath $pageName
+    $page | Set-Content -LiteralPath $pagePath -Encoding UTF8
+    Remove-Item -LiteralPath $LogFile
+
+    $folder = (Resolve-Path -LiteralPath $OutputPath).ProviderPath.TrimEnd('\', '/')
+    $zipPath = '{0}.zip' -f $folder
+    # Results written straight to the top of a drive: put the ZIP there too.
+    if ($folder -match '^([A-Za-z]:)?$') {
+        $folder = '{0}{1}' -f $folder, [System.IO.Path]::DirectorySeparatorChar
+        $zipPath = Join-Path $folder 'Discovery-Results.zip'
+    }
+    if (Test-Path -LiteralPath $zipPath) { $zipPath = '{0}_{1}.zip' -f ($zipPath -replace '\.zip$', ''), (Get-Date -Format 'yyyyMMdd_HHmmss') }
+    $zipError = ''
+    try {
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in @($pageName) + @($script:SavedFiles | ForEach-Object { $_.Name } | Sort-Object)) {
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $folder $name), $name)
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    catch { $zipError = $_.Exception.Message }
+
+    Write-Host ''
+    if ($zipError) {
+        Write-Host ('The ZIP could not be made: {0}' -f $zipError) -ForegroundColor Yellow
+        Write-Host ('Please send this folder instead: {0}' -f $folder)
+    }
+    else {
+        Write-Host 'Done. This is the ONE file to send:' -ForegroundColor Green
+        Write-Host ('  {0}' -f $zipPath)
+        Write-Host ('To look through it first, open {0}. It says what each file is. The folder next to the ZIP holds the same files.' -f $pageName)
+        Write-Host 'Send the ZIP using the secure link your assessor gave you.'
+    }
+    if ($skipped -gt 0) { Write-Host ('{0} things could not be read. They are marked in {1}.' -f $skipped, $pageName) }
 }
 
 function Invoke-Section {
@@ -174,7 +269,7 @@ if (-not $SharesOnly) {
 if ($adReady) {
 
     # --- 1. Domain and forest settings --------------------------------------
-    Invoke-Section 'Domain and forest settings' 'Get-ADDomain, Get-ADForest, Get-ADDomainController, Get-ADTrust, Get-ADOptionalFeature, Get-ADUser krbtgt, Get-ADObject' {
+    Invoke-Section 'Domain and forest settings' 'Get-ADDomain, Get-ADForest, Get-ADDomainController, Get-ADTrust, Get-ADOptionalFeature, Get-ADUser krbtgt, Get-ADObject (machine account quota, directory sync accounts)' {
         $rows = New-Object System.Collections.Generic.List[object]
         $d = $script:Domain
         $f = $script:Forest
@@ -232,6 +327,29 @@ if ($adReady) {
             if (@($trusts).Count -eq 0) { $rows.Add((New-InfoRow 'Trust' '(none)' '')) }
         }
         catch { Write-Log ('Trusts not read: {0}' -f $_.Exception.Message) 'SKIPPED' }
+
+        # Is this domain synced to Microsoft 365? Entra Connect and cloud sync leave
+        # accounts with fixed names. A sync account that is switched on and has been
+        # used in the last 30 days means sync is running.
+        try {
+            $syncFilter = '(|(sAMAccountName=MSOL_*)(sAMAccountName=AAD_*)(sAMAccountName=ADSync*)(sAMAccountName=provAgentgMSA*))'
+            $syncFound = @(Get-ADObject -LDAPFilter $syncFilter -Properties userAccountControl, lastLogonTimestamp | Where-Object { $_ })
+            $syncLast = $null
+            foreach ($s in $syncFound) {
+                if ($s.userAccountControl -band 2) { continue }
+                if (-not $s.lastLogonTimestamp) { continue }
+                $seen = [datetime]::FromFileTimeUtc([int64]$s.lastLogonTimestamp)
+                if ($null -eq $syncLast -or $seen -gt $syncLast) { $syncLast = $seen }
+            }
+            $syncOn = ($null -ne $syncLast -and ((Get-Date).ToUniversalTime() - $syncLast).TotalDays -le 30)
+            $rows.Add((New-InfoRow 'Directory sync' 'AD sync enabled' $syncOn))
+            $syncNote = 'No sync account found'
+            if ($syncFound.Count -gt 0) {
+                $syncNote = '{0} sync account(s) found, last used {1}' -f $syncFound.Count, $(if ($syncLast) { $syncLast.ToString('yyyy-MM-dd') } else { 'never or switched off' })
+            }
+            $rows.Add((New-InfoRow 'Directory sync' 'Based on' $syncNote))
+        }
+        catch { Write-Log ('Directory sync not checked: {0}' -f $_.Exception.Message) 'SKIPPED' }
 
         Save-Csv $rows 'ad_domain_info.csv'
     }
@@ -453,59 +571,226 @@ if ($adReady) {
         Write-Log ('LAPS schema present: legacy={0}, Windows LAPS={1}' -f $hasLegacyLaps, $hasWindowsLaps)
     }
 
-    # --- 6. Entra Connect (Azure AD sync) accounts --------------------------
-    Invoke-Section 'Directory sync accounts' 'Get-ADUser, Get-ADComputer' {
-        $rows = New-Object System.Collections.Generic.List[object]
-        $syncUsers = Get-ADUser -Filter "SamAccountName -like 'MSOL_*' -or SamAccountName -like 'AAD_*' -or SamAccountName -like 'ADSync*' -or SamAccountName -like 'provAgentgMSA*'" `
-            -Properties PasswordLastSet, LastLogonDate, Description, whenCreated, Enabled
-        foreach ($s in @($syncUsers)) {
-            $rows.Add([pscustomobject]@{
-                AccountType = 'Sync service account'; Name = $s.SamAccountName; Enabled = $s.Enabled
-                PasswordLastSet = $s.PasswordLastSet; PasswordAgeDays = (Get-DaysSince $s.PasswordLastSet)
-                LastLogonDate = $s.LastLogonDate; WhenCreated = $s.whenCreated; Description = $s.Description
-            })
+    # --- 7. Group Policy ----------------------------------------------------
+    # Rows for ad_security_settings.csv. Sections 7 and 8 both add to it.
+    $securityRows = New-Object System.Collections.Generic.List[object]
+
+    # Which administrative templates count as security settings. The first match wins.
+    # Everything that matches nothing here is counted in the log and not recorded.
+    $securityAreas = @(
+        @{ Area = 'Browser';                   Match = 'Google Chrome|Microsoft Edge|Internet Explorer|Mozilla|Firefox|Brave' },
+        @{ Area = 'USB and removable devices'; Match = 'Removable Storage|Device Installation|Portable Devices|AutoPlay' },
+        @{ Area = 'Disk encryption';           Match = 'BitLocker' },
+        @{ Area = 'Firewall';                  Match = 'Defender Firewall|Windows Firewall' },
+        @{ Area = 'Antivirus and SmartScreen'; Match = 'Microsoft Defender|Windows Defender|Endpoint Protection|SmartScreen|Windows Security' },
+        @{ Area = 'Local admin passwords';     Match = '(^|/)LAPS' },
+        @{ Area = 'Updates';                   Match = 'Windows Update' },
+        @{ Area = 'Remote access';             Match = 'Remote Desktop|Terminal Services|Remote Assistance|Windows Remote Management|Windows Remote Shell|OpenSSH' },
+        @{ Area = 'Screen lock and sign-in';   Match = 'Personalization|System/Logon|Windows Logon Options|Windows Hello|Credential User Interface|Sleep Settings|Biometrics' },
+        @{ Area = 'Credential protection';     Match = 'Credentials Delegation|Local Security Authority|Device Guard|Kerberos|Net Logon|Netlogon' },
+        @{ Area = 'Network hardening';         Match = 'DNS Client|Lanman|Network Provider|MS Security Guide|\bMSS\b|Link-Layer|WLAN|Windows Connection Manager|Remote Procedure Call|(^|/)Printers' },
+        @{ Area = 'Logging and PowerShell';    Match = 'PowerShell|Event Log|Event Forwarding|Audit Process Creation' },
+        @{ Area = 'Office macros and add-ins'; Match = '^(?=.*Microsoft (Office|Word|Excel|PowerPoint|Outlook|Access|Publisher|Visio|Project))(?=.*(Security|Trust Center))' },
+        @{ Area = 'App control';               Match = 'Windows Installer|App Package|(^|/)Store$|User Account Control' },
+        @{ Area = 'Cloud and AI features';     Match = 'OneDrive|Cloud Content|Copilot|Windows AI' }
+    )
+    # The same idea for settings written straight to the registry.
+    $registryAreas = @(
+        @{ Area = 'Browser';                   Match = 'Google\\(Chrome|Update)|Microsoft\\Edge|Internet Explorer|Internet Settings|Mozilla|BraveSoftware' },
+        @{ Area = 'USB and removable devices'; Match = 'USBSTOR|StorageDevicePolicies|RemovableStorageDevices|DeviceInstall' },
+        @{ Area = 'Other security';            Match = 'Control\\Lsa|Winlogon|Lanman|\\WDigest|SecurityProviders|Policies\\System|Terminal Server|Terminal Services|Windows Defender|WindowsUpdate|PowerShell|DNSClient|NetBT' }
+    )
+    # Values of settings with names like these are never written to the output.
+    $secretNames = '(?i)token|secret|passphrase|api.?key|enrollment|DefaultPassword|pre-?shared|product.?key'
+
+    function Get-NodeText {
+        # Text of the first direct child element with one of the given names.
+        param($Node, [string[]]$Names)
+        foreach ($n in $Names) {
+            $child = $Node.SelectSingleNode(("*[local-name()='{0}']" -f $n))
+            if ($child) { return $child.InnerText.Trim() }
         }
-        # The Seamless Single Sign-On computer account. Microsoft recommends rolling its key every 30 days.
-        $sso = Get-ADComputer -Filter "Name -eq 'AZUREADSSOACC'" -Properties PasswordLastSet, LastLogonDate, Description, whenCreated, Enabled
-        foreach ($s in @($sso)) {
-            $rows.Add([pscustomobject]@{
-                AccountType = 'Seamless SSO computer account'; Name = $s.Name; Enabled = $s.Enabled
-                PasswordLastSet = $s.PasswordLastSet; PasswordAgeDays = (Get-DaysSince $s.PasswordLastSet)
-                LastLogonDate = $s.LastLogonDate; WhenCreated = $s.whenCreated; Description = $s.Description
-            })
-        }
-        if ($rows.Count -eq 0) {
-            $rows.Add([pscustomobject]@{
-                AccountType = '(no directory sync accounts found)'; Name = ''; Enabled = ''
-                PasswordLastSet = ''; PasswordAgeDays = ''; LastLogonDate = ''; WhenCreated = ''; Description = ''
-            })
-        }
-        Save-Csv $rows 'ad_sync_accounts.csv'
+        return ''
     }
 
-    # --- 7. Group Policy ----------------------------------------------------
+    function Get-Area {
+        param([string]$Text, $Areas)
+        foreach ($a in $Areas) { if ($Text -match $a.Match) { return $a.Area } }
+        return ''
+    }
+
+    function Get-TemplateValue {
+        # The options filled in under one administrative template setting, as text.
+        param($Policy)
+        $parts = foreach ($option in $Policy.ChildNodes) {
+            if ($option.LocalName -notin @('DropDownList', 'Numeric', 'EditText', 'MultiText', 'CheckBox', 'ListBox')) { continue }
+            $label = (Get-NodeText $option @('Name')).TrimEnd(':', ' ')
+            if ($option.LocalName -eq 'ListBox') {
+                $items = foreach ($e in $option.SelectNodes("*[local-name()='Value']/*[local-name()='Element']")) {
+                    $itemName = Get-NodeText $e @('Name')
+                    $itemData = Get-NodeText $e @('Data')
+                    if ($itemName -and $itemName -ne $itemData) { '{0}={1}' -f $itemName, $itemData } else { $itemData }
+                }
+                $value = (@($items) -join ', ')
+            }
+            elseif ($option.LocalName -eq 'CheckBox') { $value = Get-NodeText $option @('State') }
+            elseif ($option.LocalName -eq 'MultiText') { $value = (@($option.SelectNodes("*[local-name()='Value']//text()") | ForEach-Object { $_.Value.Trim() } | Where-Object { $_ }) -join ', ') }
+            else {
+                $value = Get-NodeText $option @('Value')
+                if (-not $value) { $value = Get-NodeText $option @('State') }
+            }
+            if ($label -match $secretNames -and $value) { $value = '(hidden)' }
+            if ($label) { '{0}: {1}' -f $label, $value } else { $value }
+        }
+        Join-Values $parts
+    }
+
+    function Add-GpoSettings {
+        # Adds the security settings of one Group Policy Object. Returns how many settings were left out.
+        param([xml]$Report, $Gpo, [bool]$Linked)
+        $leftOut = 0
+        foreach ($side in @('Computer', 'User')) {
+            $sideNode = $Report.SelectSingleNode(("/*[local-name()='GPO']/*[local-name()='{0}']" -f $side))
+            if (-not $sideNode) { continue }
+            # "Linked" means: linked somewhere with the link on, and this half of the policy not switched off.
+            $inUse = ($Linked -and (Get-NodeText $sideNode @('Enabled')) -ne 'false')
+            $add = {
+                param([string]$Area, [string]$Setting, [string]$State, [string]$Value, [string]$Category)
+                $securityRows.Add([pscustomobject]@{
+                    Source = 'Group Policy'; GpoName = $Gpo.DisplayName; GpoId = $Gpo.Id; GpoInUse = $inUse; AppliesTo = $side
+                    Area = $Area; Setting = $Setting; State = $State; Value = $Value; Category = $Category
+                })
+            }
+            foreach ($item in $sideNode.SelectNodes("*[local-name()='ExtensionData']/*[local-name()='Extension']/*")) {
+                $name = Get-NodeText $item @('Name')
+                switch ($item.LocalName) {
+                    'Policy' {
+                        $category = Get-NodeText $item @('Category')
+                        $area = Get-Area $category $securityAreas
+                        if (-not $area) { $leftOut++; break }
+                        $value = Get-TemplateValue $item
+                        if ($name -match $secretNames -and $value) { $value = '(hidden)' }
+                        & $add $area $name (Get-NodeText $item @('State')) $value $category
+                    }
+                    'RegistrySetting' {
+                        $key = Get-NodeText $item @('KeyPath')
+                        $area = Get-Area $key $registryAreas
+                        if (-not $area) { $leftOut++; break }
+                        $valueNode = $item.SelectSingleNode("*[local-name()='Value']")
+                        $valueName = ''
+                        $value = ''
+                        if ($valueNode) {
+                            $valueName = Get-NodeText $valueNode @('Name')
+                            $value = Get-NodeText $valueNode @('Number', 'String', 'Strings')
+                        }
+                        if ($valueName -match $secretNames) { $value = '(hidden)' }
+                        & $add $area $valueName 'Set' $value $key
+                    }
+                    'Account' {
+                        $type = Get-NodeText $item @('Type')
+                        & $add 'Passwords and lockout' $name 'Set' (Get-NodeText $item @('SettingNumber', 'SettingBoolean', 'SettingString')) $type
+                    }
+                    'Audit' {
+                        & $add 'Audit policy' $name 'Set' ('Success={0}; Failure={1}' -f (Get-NodeText $item @('SuccessAttempts')), (Get-NodeText $item @('FailureAttempts'))) 'Basic audit policy'
+                    }
+                    'AuditSetting' {
+                        $meaning = @{ '0' = 'No Auditing'; '1' = 'Success'; '2' = 'Failure'; '3' = 'Success and Failure' }
+                        $number = Get-NodeText $item @('SettingValue')
+                        $value = $number
+                        if ($meaning.ContainsKey($number)) { $value = $meaning[$number] }
+                        & $add 'Audit policy' (Get-NodeText $item @('SubcategoryName')) 'Set' $value 'Advanced audit policy'
+                    }
+                    'UserRightsAssignment' {
+                        $members = @($item.SelectNodes("*[local-name()='Member']") | ForEach-Object { Get-NodeText $_ @('Name', 'SID') })
+                        & $add 'User rights' $name 'Set' (Join-Values $members) ''
+                    }
+                    'SecurityOptions' {
+                        $display = $item.SelectSingleNode("*[local-name()='Display']")
+                        $value = ''
+                        $key = Get-NodeText $item @('KeyName', 'SystemAccessPolicyName')
+                        if ($display) {
+                            $shown = Get-NodeText $display @('Name')
+                            if ($shown) { $name = $shown }
+                            $value = Get-NodeText $display @('DisplayString', 'DisplayBoolean', 'DisplayNumber')
+                            if (-not $value) {
+                                $fields = @($display.SelectNodes("*[local-name()='DisplayFields']/*[local-name()='Field']") | ForEach-Object { '{0}={1}' -f (Get-NodeText $_ @('Name')), (Get-NodeText $_ @('Value')) })
+                                $value = Join-Values $fields
+                            }
+                        }
+                        if (-not $value) { $value = Get-NodeText $item @('SettingNumber', 'SettingBoolean', 'SettingString', 'SettingStrings') }
+                        if (-not $name) { $name = $key }
+                        # The text of a logon banner is not needed, only that there is one.
+                        if ($key -match 'LegalNotice') { $value = '(text is set)' }
+                        & $add 'Security options' $name 'Set' $value $key
+                    }
+                    'RestrictedGroups' {
+                        $groupNode = $item.SelectSingleNode("*[local-name()='GroupName']")
+                        $group = ''
+                        if ($groupNode) { $group = Get-NodeText $groupNode @('Name', 'SID') }
+                        $members = @($item.SelectNodes("*[local-name()='Member']") | ForEach-Object { Get-NodeText $_ @('Name', 'SID') })
+                        $memberOf = @($item.SelectNodes("*[local-name()='Memberof' or local-name()='MemberOf']") | ForEach-Object { Get-NodeText $_ @('Name', 'SID') })
+                        & $add 'Restricted groups' $group 'Set' ('Members={0} | MemberOf={1}' -f (Join-Values $members), (Join-Values $memberOf)) ''
+                    }
+                    'EventLog' {
+                        & $add 'Logging and PowerShell' $name 'Set' (Get-NodeText $item @('SettingNumber', 'SettingBoolean', 'SettingString')) ('Event log: {0}' -f (Get-NodeText $item @('Log')))
+                    }
+                    'SystemServices' {
+                        & $add 'Services' $name 'Set' (Get-NodeText $item @('StartupMode')) ''
+                    }
+                    { $_ -in @('DomainProfile', 'PrivateProfile', 'PublicProfile') } {
+                        foreach ($setting in $item.ChildNodes) {
+                            if ($setting.NodeType -ne 'Element') { continue }
+                            & $add 'Firewall' ('{0}: {1}' -f $item.LocalName, $setting.LocalName) 'Set' (Get-NodeText $setting @('Value')) ''
+                        }
+                    }
+                    'RuleCollection' {
+                        $mode = ''
+                        $modeNode = $item.SelectSingleNode("*[local-name()='EnforcementMode']")
+                        if ($modeNode) { $mode = Get-NodeText $modeNode @('Mode') }
+                        $ruleCount = $item.SelectNodes("*[contains(local-name(), 'Rule')]").Count
+                        & $add 'App control' ('AppLocker: {0}' -f $item.GetAttribute('Type')) 'Set' ('{0}; {1} rules' -f $mode, $ruleCount) ''
+                    }
+                    'RegistrySettings' {
+                        # Group Policy Preferences: registry values pushed to computers.
+                        foreach ($p in $item.SelectNodes(".//*[local-name()='Registry']/*[local-name()='Properties']")) {
+                            $key = '{0}\{1}' -f $p.GetAttribute('hive'), $p.GetAttribute('key')
+                            $area = Get-Area $key $registryAreas
+                            if (-not $area) { $leftOut++; continue }
+                            $valueName = $p.GetAttribute('name')
+                            $value = $p.GetAttribute('value')
+                            if ($valueName -match $secretNames) { $value = '(hidden)' }
+                            $action = @{ C = 'Create'; R = 'Replace'; U = 'Update'; D = 'Delete' }["$($p.GetAttribute('action'))"]
+                            & $add $area $valueName "$action" $value $key
+                        }
+                    }
+                    'Blocked' { }
+                    default { $leftOut++ }
+                }
+            }
+        }
+        return $leftOut
+    }
+
     if ($SkipGpo) {
-        Write-Log 'Group Policy report skipped because -SkipGpo was used.' 'SKIPPED'
+        Write-Log 'Group Policy skipped because -SkipGpo was used.' 'SKIPPED'
     }
     else {
         Invoke-Section 'Group Policy' 'Get-GPO -All, Get-GPOReport' {
             Import-Module GroupPolicy
             $gpos = Get-GPO -All
-            # One HTML report with the settings of every GPO.
-            $htmlPath = Join-Path $OutputPath 'ad_gpo_report.html'
-            Get-GPOReport -All -ReportType Html -Path $htmlPath
-            Write-Log 'Wrote ad_gpo_report.html'
-
-            # Where each GPO is linked.
             $rows = New-Object System.Collections.Generic.List[object]
+            $leftOutTotal = 0
             foreach ($g in @($gpos)) {
                 $links = @()
+                $report = $null
                 try {
                     [xml]$report = Get-GPOReport -Guid $g.Id -ReportType Xml
                     $links = @($report.GPO.LinksTo | Where-Object { $_ })
                 }
-                catch { Write-Log ('Links for GPO {0} not read: {1}' -f $g.DisplayName, $_.Exception.Message) 'SKIPPED' }
-                if ($links.Count -eq 0) {
+                catch { Write-Log ('GPO {0} not read: {1}' -f $g.DisplayName, $_.Exception.Message) 'SKIPPED' }
+
+                # Where the GPO is linked.
+                if ($report -and $links.Count -eq 0) {
                     $rows.Add([pscustomobject]@{
                         GpoName = $g.DisplayName; GpoId = $g.Id; GpoStatus = $g.GpoStatus; Created = $g.CreationTime
                         Modified = $g.ModificationTime; LinkedTo = '(not linked)'; LinkEnabled = ''; Enforced = ''
@@ -517,20 +802,36 @@ if ($adReady) {
                         Modified = $g.ModificationTime; LinkedTo = $l.SOMPath; LinkEnabled = $l.Enabled; Enforced = $l.NoOverride
                     })
                 }
+
+                # Its security, browser and USB settings.
+                if (-not $report) { continue }
+                try {
+                    $linked = (@($links | Where-Object { "$($_.Enabled)" -eq 'true' }).Count -gt 0)
+                    $leftOutTotal += (Add-GpoSettings $report $g $linked)
+                }
+                catch { Write-Log ('Settings of GPO {0} not fully read: {1}' -f $g.DisplayName, $_.Exception.Message) 'SKIPPED' }
             }
             Save-Csv $rows 'ad_gpo_links.csv'
+            Write-Log ('{0} other Group Policy items (drive maps, printers, scripts, desktop settings and so on) were left out.' -f $leftOutTotal)
         }
     }
 
     # --- 8. Domain controller audit policy ----------------------------------
-    Invoke-Section 'Audit policy' 'auditpol.exe /get /category:*' {
-        $auditPath = Join-Path $OutputPath 'ad_dc_audit_policy.txt'
+    Invoke-Section 'Audit policy' 'auditpol.exe /get /category:* /r' {
         $auditpol = Join-Path $env:SystemRoot 'System32\auditpol.exe'
-        $auditOutput = & $auditpol /get /category:* 2>&1
+        $auditOutput = & $auditpol /get /category:* /r 2>&1
         if ($LASTEXITCODE -ne 0) { throw ('auditpol.exe returned exit code {0}. It needs an elevated window. Output: {1}' -f $LASTEXITCODE, ($auditOutput -join ' ')) }
-        $auditOutput | Out-File -FilePath $auditPath -Encoding UTF8
-        Write-Log 'Wrote ad_dc_audit_policy.txt'
+        # Columns: machine, target, subcategory, GUID, inclusion, exclusion. Read by position,
+        # because Windows translates the column names.
+        $auditLines = @($auditOutput | ForEach-Object { "$_" } | Where-Object { $_.Trim() } | Select-Object -Skip 1)
+        foreach ($a in @($auditLines | ConvertFrom-Csv -Header 'Machine', 'Target', 'Subcategory', 'Guid', 'Inclusion', 'Exclusion')) {
+            $securityRows.Add([pscustomobject]@{
+                Source = 'This domain controller'; GpoName = ''; GpoId = ''; GpoInUse = ''; AppliesTo = 'Computer'
+                Area = 'Audit policy'; Setting = $a.Subcategory; State = 'In effect'; Value = $a.Inclusion; Category = 'Advanced audit policy'
+            })
+        }
     }
+    Save-Csv $securityRows 'ad_security_settings.csv'
 }
 
 # ---------------------------------------------------------------------------
@@ -639,8 +940,4 @@ Save-Csv $ntfsRows 'ad_share_ntfs.csv'
 # Finish
 # ---------------------------------------------------------------------------
 Write-Log 'Finished. Nothing has been sent anywhere.'
-Write-Host ''
-Write-Host 'Results folder:' -ForegroundColor Green
-Write-Host ('  {0}' -f $OutputPath)
-Write-Host 'Please review the files in that folder, then send the whole folder to your assessor using the secure link they gave you.'
-Write-Host 'Lines marked SKIPPED in run_log.txt show anything that could not be collected.'
+Complete-Results
