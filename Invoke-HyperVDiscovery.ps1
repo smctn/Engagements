@@ -7,8 +7,9 @@
       - Reads the configuration of THIS Hyper-V host: host settings, virtual
         machines, checkpoints, replication, virtual switches, virtual disks,
         storage and who can administer the host.
-      - Writes the results as CSV files into ONE new folder. You review that
-        folder, then send it to the assessor.
+      - Writes the results as CSV files into ONE new folder and packs them
+        into ONE ZIP with a contents page. You look through it, then send the ZIP
+        to the assessor.
 
     WHAT THIS SCRIPT NEVER DOES
       - It makes no changes. It only runs "Get-" commands and registry reads.
@@ -55,7 +56,7 @@
     Do not open each virtual disk file's header for its size and type. Use this if the host has hundreds of disks.
 
 .NOTES
-    Version: 1.0.0
+    Version: 1.1.0
     Requires: Windows PowerShell 5.1 on Windows Server 2016 or later, or Windows 10 or 11 with Hyper-V.
     Uses the Hyper-V PowerShell module that Windows installs with the Hyper-V management tools.
     No other modules to install.
@@ -67,7 +68,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $HostName = "$env:COMPUTERNAME"
 if (-not $HostName) { $HostName = [System.Net.Dns]::GetHostName() }
 
@@ -108,7 +109,98 @@ function Save-Csv {
     }
     $path = Join-Path $OutputPath $FileName
     $rowArray | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $script:SavedFiles.Add([pscustomobject]@{ Name = $FileName; Rows = $rowArray.Count })
     Write-Log ('Wrote {0} ({1} rows)' -f $FileName, $rowArray.Count)
+}
+
+# ---------------------------------------------------------------------------
+# Contents page and ZIP
+# ---------------------------------------------------------------------------
+$ResultTitle = 'Hyper-V discovery results'
+
+# What each file holds and why the assessor needs it. Printed on the contents page.
+$FileNotes = [ordered]@{
+    'hv_host.csv'         = 'Host version, patch level, backup, antivirus and security settings. One row.'
+    'hv_vms.csv'          = 'Virtual machines with version, security options and state.'
+    'hv_checkpoints.csv'  = 'Checkpoints and their age. Old ones are a risk.'
+    'hv_replication.csv'  = 'Replication to another host.'
+    'hv_vm_network.csv'   = 'Which network each virtual machine is on.'
+    'hv_switches.csv'     = 'Virtual switches.'
+    'hv_host_network.csv' = 'The host''s own network adapters.'
+    'hv_disks.csv'        = 'Virtual disk files with size and type. No contents.'
+    'hv_storage.csv'      = 'Drives and free space.'
+    'hv_admins.csv'       = 'Who can administer the host.'
+}
+$NotCollected = @(
+    'Nothing from inside any virtual machine or virtual disk.',
+    'No passwords. The text of Notes fields is left out.'
+)
+$script:SavedFiles = New-Object System.Collections.Generic.List[object]
+
+function Complete-Results {
+    # Puts the contents page on top of the log, then packs the files this script
+    # wrote (and nothing else in the folder) into one ZIP next to the folder.
+    $logLines = @(Get-Content -LiteralPath $LogFile -Encoding UTF8)
+    $skipped = @($logLines | Where-Object { $_ -like '* `[SKIPPED`] *' }).Count
+    $page = New-Object System.Collections.Generic.List[string]
+    $page.Add($ResultTitle)
+    $page.Add(('Made on {0} by script version {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $ScriptVersion))
+    $page.Add('')
+    $page.Add('WHAT IS IN HERE')
+    $page.Add('This is everything the script collected. Each file is a plain table you can open in Excel.')
+    $page.Add('')
+    foreach ($f in @($script:SavedFiles | Sort-Object Name)) {
+        $page.Add(('  {0}  ({1} rows)' -f $f.Name, $f.Rows))
+        if ($FileNotes.Contains($f.Name)) { $page.Add(('      {0}' -f $FileNotes[$f.Name])) }
+    }
+    $page.Add('')
+    $page.Add('WHAT IS NOT IN HERE')
+    foreach ($n in $NotCollected) { $page.Add(('  - {0}' -f $n)) }
+    $page.Add('')
+    if ($skipped -gt 0) { $page.Add(('{0} notes about things that could not be read are marked in the log below. That is normal when a feature is not in use.' -f $skipped)) }
+    $page.Add('The script changed nothing and sent nothing to the assessor. You decide whether to send this.')
+    $page.Add('')
+    $page.Add('FULL LOG OF WHAT THE SCRIPT DID')
+    foreach ($l in $logLines) { $page.Add($l) }
+    $pageName = '00_READ_ME_run_log.txt'
+    $pagePath = Join-Path $OutputPath $pageName
+    $page | Set-Content -LiteralPath $pagePath -Encoding UTF8
+    Remove-Item -LiteralPath $LogFile
+
+    $folder = (Resolve-Path -LiteralPath $OutputPath).ProviderPath.TrimEnd('\', '/')
+    $zipPath = '{0}.zip' -f $folder
+    # Results written straight to the top of a drive: put the ZIP there too.
+    if ($folder -match '^([A-Za-z]:)?$') {
+        $folder = '{0}{1}' -f $folder, [System.IO.Path]::DirectorySeparatorChar
+        $zipPath = Join-Path $folder 'Discovery-Results.zip'
+    }
+    if (Test-Path -LiteralPath $zipPath) { $zipPath = '{0}_{1}.zip' -f ($zipPath -replace '\.zip$', ''), (Get-Date -Format 'yyyyMMdd_HHmmss') }
+    $zipError = ''
+    try {
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in @($pageName) + @($script:SavedFiles | ForEach-Object { $_.Name } | Sort-Object)) {
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $folder $name), $name)
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    catch { $zipError = $_.Exception.Message }
+
+    Write-Host ''
+    if ($zipError) {
+        Write-Host ('The ZIP could not be made: {0}' -f $zipError) -ForegroundColor Yellow
+        Write-Host ('Please send this folder instead: {0}' -f $folder)
+    }
+    else {
+        Write-Host 'Done. This is the ONE file to send:' -ForegroundColor Green
+        Write-Host ('  {0}' -f $zipPath)
+        Write-Host ('To look through it first, open {0}. It says what each file is. The folder next to the ZIP holds the same files.' -f $pageName)
+        Write-Host 'Send the ZIP using the secure link your assessor gave you.'
+    }
+    if ($skipped -gt 0) { Write-Host ('{0} things could not be read. They are marked in {1}.' -f $skipped, $pageName) }
 }
 
 function Invoke-Section {
@@ -651,8 +743,4 @@ Save-Csv @([pscustomobject]$hostRow) 'hv_host.csv'
 # Finish
 # ---------------------------------------------------------------------------
 Write-Log 'Finished. Nothing has been sent anywhere.'
-Write-Host ''
-Write-Host 'Results folder:' -ForegroundColor Green
-Write-Host ('  {0}' -f $OutputPath)
-Write-Host 'Please review the files in that folder, then send the whole folder to your assessor using the secure link they gave you.'
-Write-Host 'Lines marked SKIPPED in run_log.txt show anything that could not be collected.'
+Complete-Results

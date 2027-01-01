@@ -12,7 +12,8 @@
         records the certificate and the security headers.
       - Lists outside services the domain has been registered with, read from
         its public verification records (for example Microsoft 365, OpenAI).
-      - Writes the results as CSV files into ONE new folder.
+      - Writes the results as CSV files into ONE new folder and packs them
+        into ONE ZIP with a contents page.
 
     WHAT THIS SCRIPT NEVER DOES
       - No port scanning, no sign-in attempts, no vulnerability tests and no
@@ -82,7 +83,7 @@
     How long to wait for each DNS answer or web connection. Default 15.
 
 .NOTES
-    Version: 1.0.0
+    Version: 1.1.0
     Requires: Windows PowerShell 5.1 or PowerShell 7 (Windows or Linux). No modules to install.
 #>
 [CmdletBinding(PositionalBinding = $false)]
@@ -99,7 +100,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $UserAgent = 'Mozilla/5.0 (compatible; External-Discovery/1.0)'
 
 # Tidy the domain names: no scheme, no path, no leading @ or www.
@@ -148,7 +149,92 @@ function Save-Csv {
     }
     $path = Join-Path $OutputPath $FileName
     $rowArray | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $script:SavedFiles.Add([pscustomobject]@{ Name = $FileName; Rows = $rowArray.Count })
     Write-Log ('Wrote {0} ({1} rows)' -f $FileName, $rowArray.Count)
+}
+
+# ---------------------------------------------------------------------------
+# Contents page and ZIP
+# ---------------------------------------------------------------------------
+$ResultTitle = 'Outside check results'
+
+# What each file holds and why it matters. Printed on the contents page.
+$FileNotes = [ordered]@{
+    'ext_mail.csv'     = 'Mail routing and anti-spoofing records (SPF, DMARC, MTA-STS).'
+    'ext_dkim.csv'     = 'DKIM mail-signing records found.'
+    'ext_dns.csv'      = 'Public DNS records.'
+    'ext_services.csv' = 'Outside services the domain is registered with.'
+    'ext_hosts.csv'    = 'Common host names that exist in public DNS.'
+    'ext_web.csv'      = 'Website certificate and security headers.'
+}
+$NotCollected = @(
+    'Only public information. No sign-in, port scan or vulnerability test was done.'
+)
+$script:SavedFiles = New-Object System.Collections.Generic.List[object]
+
+function Complete-Results {
+    # Puts the contents page on top of the log, then packs the files this script
+    # wrote (and nothing else in the folder) into one ZIP next to the folder.
+    $logLines = @(Get-Content -LiteralPath $LogFile -Encoding UTF8)
+    $skipped = @($logLines | Where-Object { $_ -like '* `[SKIPPED`] *' }).Count
+    $page = New-Object System.Collections.Generic.List[string]
+    $page.Add($ResultTitle)
+    $page.Add(('Made on {0} by script version {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $ScriptVersion))
+    $page.Add('')
+    $page.Add('WHAT IS IN HERE')
+    $page.Add('This is everything the script collected. Each file is a plain table you can open in Excel.')
+    $page.Add('')
+    foreach ($f in @($script:SavedFiles | Sort-Object Name)) {
+        $page.Add(('  {0}  ({1} rows)' -f $f.Name, $f.Rows))
+        if ($FileNotes.Contains($f.Name)) { $page.Add(('      {0}' -f $FileNotes[$f.Name])) }
+    }
+    $page.Add('')
+    $page.Add('WHAT IS NOT IN HERE')
+    foreach ($n in $NotCollected) { $page.Add(('  - {0}' -f $n)) }
+    $page.Add('')
+    if ($skipped -gt 0) { $page.Add(('{0} notes about things that could not be read are marked in the log below. That is normal when a feature is not in use.' -f $skipped)) }
+    $page.Add('The script changed nothing.')
+    $page.Add('')
+    $page.Add('FULL LOG OF WHAT THE SCRIPT DID')
+    foreach ($l in $logLines) { $page.Add($l) }
+    $pageName = '00_READ_ME_run_log.txt'
+    $pagePath = Join-Path $OutputPath $pageName
+    $page | Set-Content -LiteralPath $pagePath -Encoding UTF8
+    Remove-Item -LiteralPath $LogFile
+
+    $folder = (Resolve-Path -LiteralPath $OutputPath).ProviderPath.TrimEnd('\', '/')
+    $zipPath = '{0}.zip' -f $folder
+    # Results written straight to the top of a drive: put the ZIP there too.
+    if ($folder -match '^([A-Za-z]:)?$') {
+        $folder = '{0}{1}' -f $folder, [System.IO.Path]::DirectorySeparatorChar
+        $zipPath = Join-Path $folder 'Discovery-Results.zip'
+    }
+    if (Test-Path -LiteralPath $zipPath) { $zipPath = '{0}_{1}.zip' -f ($zipPath -replace '\.zip$', ''), (Get-Date -Format 'yyyyMMdd_HHmmss') }
+    $zipError = ''
+    try {
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in @($pageName) + @($script:SavedFiles | ForEach-Object { $_.Name } | Sort-Object)) {
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $folder $name), $name)
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    catch { $zipError = $_.Exception.Message }
+
+    Write-Host ''
+    if ($zipError) {
+        Write-Host ('The ZIP could not be made: {0}' -f $zipError) -ForegroundColor Yellow
+        Write-Host ('The results are in this folder: {0}' -f $folder)
+    }
+    else {
+        Write-Host 'Done. Everything is in this one file:' -ForegroundColor Green
+        Write-Host ('  {0}' -f $zipPath)
+        Write-Host ('To look through it first, open {0}. It says what each file is. The folder next to the ZIP holds the same files.' -f $pageName)
+    }
+    if ($skipped -gt 0) { Write-Host ('{0} things could not be read. They are marked in {1}.' -f $skipped, $pageName) }
 }
 
 function Invoke-Section {
@@ -917,8 +1003,5 @@ Save-Csv $webRows 'ext_web.csv'
 # Finish
 # ---------------------------------------------------------------------------
 Write-Log ('Finished. {0} DNS questions asked, {1} failed.' -f $script:DnsQueryCount, $script:DnsFailures)
-Write-Host ''
-Write-Host 'Results folder:' -ForegroundColor Green
-Write-Host ('  {0}' -f $OutputPath)
+Complete-Results
 Write-Host 'A DKIM selector that was not found is not proof that DKIM is off. Check a real message header and run again with -DkimSelectors.'
-Write-Host 'Lines marked SKIPPED in run_log.txt show anything that could not be collected.'

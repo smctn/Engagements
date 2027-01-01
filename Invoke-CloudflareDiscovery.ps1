@@ -7,8 +7,10 @@
       - Asks for a READ-ONLY Cloudflare API token (typed input is hidden).
       - Reads the configuration of ONE Cloudflare account from Cloudflare's
         official API: members, zones, DNS records, SSL/TLS and security settings,
-        WAF rules, Zero Trust settings (if used) and the recent audit log.
-      - Writes the results as CSV files into ONE new folder next to this script.
+        WAF rules and Zero Trust settings (if used).
+      - Writes the results as CSV files into ONE new folder and packs them
+        into ONE ZIP with a contents page. You look through it, then send the ZIP
+        to the assessor.
 
     WHAT THIS SCRIPT NEVER DOES
       - It makes no changes. Every request is an HTTP GET (a read). With a
@@ -50,14 +52,18 @@
 .PARAMETER OutputPath
     Folder to write results to. Defaults to a new timestamped folder next to this script.
 
+.PARAMETER IncludeAuditLog
+    Also collect the account's audit log (who changed what, with IP addresses).
+    Off unless the assessor asks for it.
+
 .PARAMETER AuditDays
-    How many days of audit log to collect. Default 30.
+    How many days of audit log to collect with -IncludeAuditLog. Default 30.
 
 .PARAMETER SkipZeroTrust
     Skip the Zero Trust (Access, Gateway, WARP, Tunnel) section.
 
 .NOTES
-    Version: 1.0.0
+    Version: 1.1.0
     Requires: Windows PowerShell 5.1 or PowerShell 7. No modules.
     The token can also be supplied in the CLOUDFLARE_API_TOKEN environment
     variable instead of being typed.
@@ -67,12 +73,13 @@ param(
     [string]$AccountName = '',
     [string]$AccountId = '',
     [string]$OutputPath = '',
+    [switch]$IncludeAuditLog,
     [int]$AuditDays = 30,
     [switch]$SkipZeroTrust
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $ApiBase = 'https://api.cloudflare.com/client/v4'
 
 # Field names that could hold a secret. Their values are never written to output.
@@ -128,7 +135,115 @@ function Save-Csv {
     }
     $path = Join-Path $OutputPath $FileName
     $rowArray | Select-Object -Property $columns.ToArray() | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $script:SavedFiles.Add([pscustomobject]@{ Name = $FileName; Rows = $rowArray.Count })
     Write-Log ('Wrote {0} ({1} rows)' -f $FileName, $rowArray.Count)
+}
+
+# ---------------------------------------------------------------------------
+# Contents page and ZIP
+# ---------------------------------------------------------------------------
+$ResultTitle = 'Cloudflare discovery results'
+
+# What each file holds and why the assessor needs it. Printed on the contents page.
+$FileNotes = [ordered]@{
+    'cf_account.csv'               = 'Account name and account-wide settings.'
+    'cf_members.csv'               = 'Who can sign in to Cloudflare, their roles and whether two-factor is on.'
+    'cf_account_api_tokens.csv'    = 'API token names, permissions and expiry dates. Never the tokens.'
+    'cf_zones.csv'                 = 'Your domains on Cloudflare.'
+    'cf_dns_records.csv'           = 'DNS records. Shows what is exposed and what is behind Cloudflare.'
+    'cf_zone_settings.csv'         = 'Encryption and security settings per domain.'
+    'cf_rules.csv'                 = 'Firewall and rate-limiting rules.'
+    'cf_ip_access_rules.csv'       = 'Addresses that are always allowed or blocked.'
+    'cf_page_rules.csv'            = 'Page rules, which can switch protection off for some pages.'
+    'cf_edge_certificates.csv'     = 'Website certificates and expiry dates.'
+    'cf_email_routing_rules.csv'   = 'Where routed email is sent.'
+    'cf_log_export_jobs.csv'       = 'Whether logs are exported. No storage addresses.'
+    'cf_alert_notifications.csv'   = 'Which alerts are switched on.'
+    'cf_zt_organization.csv'       = 'Zero Trust account settings.'
+    'cf_zt_identity_providers.csv' = 'Sign-in providers, name and type only.'
+    'cf_zt_access_apps.csv'        = 'Applications protected by Access.'
+    'cf_zt_access_policies.csv'    = 'Who is let in to each application.'
+    'cf_zt_access_groups.csv'      = 'Groups used by those policies.'
+    'cf_zt_service_tokens.csv'     = 'Service token names and expiry dates. Never the tokens.'
+    'cf_zt_gateway_settings.csv'   = 'Web filtering settings.'
+    'cf_zt_gateway_policies.csv'   = 'Web filtering rules.'
+    'cf_zt_gateway_locations.csv'  = 'Office locations used for DNS filtering.'
+    'cf_zt_device_posture.csv'     = 'Health checks a device must pass.'
+    'cf_zt_device_profiles.csv'    = 'Settings of the WARP app on devices.'
+    'cf_zt_devices.csv'            = 'Devices enrolled in Zero Trust.'
+    'cf_tunnels.csv'               = 'Tunnels and the internal services they publish.'
+    'cf_audit_log.csv'             = 'Recent changes to the account. Collected only because -IncludeAuditLog was used.'
+}
+$NotCollected = @(
+    'No API tokens, tunnel tokens, passwords or private keys.',
+    'No website content or visitor traffic.'
+)
+$script:SavedFiles = New-Object System.Collections.Generic.List[object]
+
+function Complete-Results {
+    # Puts the contents page on top of the log, then packs the files this script
+    # wrote (and nothing else in the folder) into one ZIP next to the folder.
+    $logLines = @(Get-Content -LiteralPath $LogFile -Encoding UTF8)
+    $skipped = @($logLines | Where-Object { $_ -like '* `[SKIPPED`] *' }).Count
+    $page = New-Object System.Collections.Generic.List[string]
+    $page.Add($ResultTitle)
+    $page.Add(('Made on {0} by script version {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $ScriptVersion))
+    $page.Add('')
+    $page.Add('WHAT IS IN HERE')
+    $page.Add('This is everything the script collected. Each file is a plain table you can open in Excel.')
+    $page.Add('')
+    foreach ($f in @($script:SavedFiles | Sort-Object Name)) {
+        $page.Add(('  {0}  ({1} rows)' -f $f.Name, $f.Rows))
+        if ($FileNotes.Contains($f.Name)) { $page.Add(('      {0}' -f $FileNotes[$f.Name])) }
+    }
+    $page.Add('')
+    $page.Add('WHAT IS NOT IN HERE')
+    foreach ($n in $NotCollected) { $page.Add(('  - {0}' -f $n)) }
+    $page.Add('')
+    if ($skipped -gt 0) { $page.Add(('{0} notes about things that could not be read are marked in the log below. That is normal when a feature is not in use.' -f $skipped)) }
+    $page.Add('The script changed nothing and sent nothing to the assessor. You decide whether to send this.')
+    $page.Add('')
+    $page.Add('FULL LOG OF WHAT THE SCRIPT DID')
+    foreach ($l in $logLines) { $page.Add($l) }
+    $pageName = '00_READ_ME_run_log.txt'
+    $pagePath = Join-Path $OutputPath $pageName
+    $page | Set-Content -LiteralPath $pagePath -Encoding UTF8
+    Remove-Item -LiteralPath $LogFile
+
+    $folder = (Resolve-Path -LiteralPath $OutputPath).ProviderPath.TrimEnd('\', '/')
+    $zipPath = '{0}.zip' -f $folder
+    # Results written straight to the top of a drive: put the ZIP there too.
+    if ($folder -match '^([A-Za-z]:)?$') {
+        $folder = '{0}{1}' -f $folder, [System.IO.Path]::DirectorySeparatorChar
+        $zipPath = Join-Path $folder 'Discovery-Results.zip'
+    }
+    if (Test-Path -LiteralPath $zipPath) { $zipPath = '{0}_{1}.zip' -f ($zipPath -replace '\.zip$', ''), (Get-Date -Format 'yyyyMMdd_HHmmss') }
+    $zipError = ''
+    try {
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in @($pageName) + @($script:SavedFiles | ForEach-Object { $_.Name } | Sort-Object)) {
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $folder $name), $name)
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    catch { $zipError = $_.Exception.Message }
+
+    Write-Host ''
+    if ($zipError) {
+        Write-Host ('The ZIP could not be made: {0}' -f $zipError) -ForegroundColor Yellow
+        Write-Host ('Please send this folder instead: {0}' -f $folder)
+    }
+    else {
+        Write-Host 'Done. This is the ONE file to send:' -ForegroundColor Green
+        Write-Host ('  {0}' -f $zipPath)
+        Write-Host ('To look through it first, open {0}. It says what each file is. The folder next to the ZIP holds the same files.' -f $pageName)
+        Write-Host 'Send the ZIP using the secure link your assessor gave you.'
+    }
+    if ($skipped -gt 0) { Write-Host ('{0} things could not be read. They are marked in {1}.' -f $skipped, $pageName) }
 }
 
 function Invoke-Section {
@@ -840,31 +955,36 @@ else {
 }
 
 # --- 8. Audit log -----------------------------------------------------------
-Invoke-Section 'Audit log' {
-    $before = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    $since = (Get-Date).ToUniversalTime().AddDays(-1 * $AuditDays).ToString('yyyy-MM-ddTHH:mm:ssZ')
-    $path = '/accounts/{0}/logs/audit?since={1}&before={2}&limit=1000' -f $acct, [uri]::EscapeDataString($since), [uri]::EscapeDataString($before)
-    $entries = @(Get-CfAll $path -MaxItems 10000)
-    $rows = foreach ($e in $entries) {
-        [pscustomobject]@{
-            TimeUtc           = (Format-Date $e.action.time)
-            ActorEmail        = $e.actor.email
-            ActorType         = $e.actor.type
-            ActorIp           = $e.actor.ip_address
-            ApiTokenName      = $e.actor.token_name
-            ActionType        = $e.action.type
-            ActionResult      = $e.action.result
-            ActionDescription = $e.action.description
-            Product           = $e.resource.product
-            ResourceType      = $e.resource.type
-            ResourceScope     = $e.resource.scope
-            Zone              = $e.zone.name
-            Method            = $e.raw.method
-            Uri               = $e.raw.uri
+if (-not $IncludeAuditLog) {
+    Write-Log 'Audit log not collected. It is off unless -IncludeAuditLog is used.'
+}
+else {
+    Invoke-Section 'Audit log' {
+        $before = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $since = (Get-Date).ToUniversalTime().AddDays(-1 * $AuditDays).ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $path = '/accounts/{0}/logs/audit?since={1}&before={2}&limit=1000' -f $acct, [uri]::EscapeDataString($since), [uri]::EscapeDataString($before)
+        $entries = @(Get-CfAll $path -MaxItems 10000)
+        $rows = foreach ($e in $entries) {
+            [pscustomobject]@{
+                TimeUtc           = (Format-Date $e.action.time)
+                ActorEmail        = $e.actor.email
+                ActorType         = $e.actor.type
+                ActorIp           = $e.actor.ip_address
+                ApiTokenName      = $e.actor.token_name
+                ActionType        = $e.action.type
+                ActionResult      = $e.action.result
+                ActionDescription = $e.action.description
+                Product           = $e.resource.product
+                ResourceType      = $e.resource.type
+                ResourceScope     = $e.resource.scope
+                Zone              = $e.zone.name
+                Method            = $e.raw.method
+                Uri               = $e.raw.uri
+            }
         }
+        Save-Csv $rows 'cf_audit_log.csv'
+        if ($entries.Count -ge 10000) { Write-Log 'Audit log was capped at 10000 rows.' }
     }
-    Save-Csv $rows 'cf_audit_log.csv'
-    if ($entries.Count -ge 10000) { Write-Log 'Audit log was capped at 10000 rows.' }
 }
 
 # ---------------------------------------------------------------------------
@@ -872,8 +992,5 @@ Invoke-Section 'Audit log' {
 # ---------------------------------------------------------------------------
 $script:ApiToken = $null
 Write-Log 'Finished. The API token has been discarded. Nothing has been sent anywhere.'
-Write-Host ''
-Write-Host 'Results folder:' -ForegroundColor Green
-Write-Host ('  {0}' -f $OutputPath)
+Complete-Results
 Write-Host 'Remember to delete the API token in the Cloudflare dashboard now that the run is complete.' -ForegroundColor Yellow
-Write-Host 'Lines marked SKIPPED in run_log.txt show anything that could not be collected, usually a feature that is not in use.'
